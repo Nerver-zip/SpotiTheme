@@ -152,5 +152,5 @@ jobs:
             run_apksigner sign --min-sdk-version 28 --ks "$tmp/test.jks" --ks-key-alias test --ks-pass "file:$tmp/ks-pass" --key-pass "file:$tmp/key-pass" --out "$tmp/out.apk" "$tmp/in.apk"
             verify_out="$(run_apksigner verify --min-sdk-version 28 --print-certs "$tmp/out.apk")"
             printf "%s\n" "$verify_out"
-            grep -Eq '^(Signer #1|V3\.[0-9]+ Signer:) certificate SHA-256 digest:' <<<"${verify_out//$'\''\r'\''/}"
+            grep -Eq "^(Signer #1|V3\.[0-9]+ Signer:) certificate SHA-256 digest:" <<<"${verify_out//$'\''\r'\''/}"
           '
