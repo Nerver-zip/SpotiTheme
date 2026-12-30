@@ -16,7 +16,7 @@ verify_lspatch() {
     [[ -x "$APKSIGNER" ]] || die 'Set APKSIGNER to the Android SDK apksigner executable.'
     local actual
     actual="$(sha256sum "$INSTALLER/vendor/lspatch.jar" | awk '{print $1}')"
-    [[ "$actual" == d238fdc414d121b7fa454d8b4ccf420df3a8c97d563761861ff92bd9c5da2165 ]] || die 'Vendored LSPatch checksum mismatch.'
+    [[ "$actual" == 34a7611692b6cda1a21e3b26cbdaab3967bb83eff4ace6be69f2cd5392bb784f ]] || die 'Vendored LSPatch checksum mismatch.'
 }
 install_rootless() {
     verify_lspatch

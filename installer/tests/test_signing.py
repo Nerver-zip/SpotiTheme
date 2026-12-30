@@ -75,6 +75,7 @@ patch_split_set
 '''
             env = dict(
                 os.environ,
+                PATH=f"{mock_bin}:{os.environ.get('PATH', '')}",
                 INSTALLER_ROOT=str(INSTALLER),
                 MOCK_WORK=str(work),
                 MOCK_MODULE=str(module),
@@ -131,6 +132,39 @@ patch_split_set
             self.assertEqual(result.returncode, 1)
             self.assertIn("SPOTITHEME_KEY_ALIAS", result.stderr)
             self.assertNotIn("java:", trace)
+
+    def test_verify_lspatch_accepts_vendored_checksum_and_rejects_mismatch(self):
+        with tempfile.TemporaryDirectory(prefix="spotitheme-verify-test-") as temporary:
+            root = Path(temporary)
+            mock_bin = root / "bin"
+            mock_bin.mkdir()
+            for tool in ("java", "keytool", "apksigner"):
+                path = mock_bin / tool
+                path.write_text("#!/usr/bin/env bash\nexit 0\n")
+                path.chmod(0o755)
+            fake_installer = root / "installer"
+            (fake_installer / "vendor").mkdir(parents=True)
+            (fake_installer / "vendor" / "lspatch.jar").write_bytes(b"corrupted")
+
+            env = dict(
+                os.environ,
+                PATH=f"{mock_bin}:{os.environ.get('PATH', '')}",
+                APKSIGNER=str(mock_bin / "apksigner"),
+                INSTALLER_ROOT=str(INSTALLER),
+                FAKE_INSTALLER=str(fake_installer),
+            )
+            ok = subprocess.run(
+                ["bash", "-c", 'set -euo pipefail; source "$INSTALLER_ROOT/lib/ui.sh"; source "$INSTALLER_ROOT/lib/lspatch.sh"; INSTALLER="$INSTALLER_ROOT"; REPO="$INSTALLER_ROOT/.."; verify_lspatch'],
+                env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            bad = subprocess.run(
+                ["bash", "-c", 'set -euo pipefail; source "$INSTALLER_ROOT/lib/ui.sh"; source "$INSTALLER_ROOT/lib/lspatch.sh"; INSTALLER="$FAKE_INSTALLER"; REPO="$FAKE_INSTALLER/.."; verify_lspatch'],
+                env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("Vendored LSPatch checksum mismatch.", bad.stderr)
 
 
 if __name__ == "__main__":
