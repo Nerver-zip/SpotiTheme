@@ -49,3 +49,108 @@ jobs:
           name: android-reports
           path: app/build/reports/
           retention-days: 14
+
+  windows-msys2-preflight:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install pinned build-tools 35.0.0
+        shell: pwsh
+        run: sdkmanager 'build-tools;35.0.0'
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-python
+      - name: Verify MSYS2 UCRT64 rootless preflight and apksigner.bat
+        shell: msys2 {0}
+        env:
+          RUNNER_ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          RUNNER_JAVA_HOME: ${{ env.JAVA_HOME }}
+        run: |
+          set -euo pipefail
+          java_bin="$(cygpath -u "$RUNNER_JAVA_HOME")/bin"
+          sdk_unix="$(cygpath -u "$RUNNER_ANDROID_HOME")"
+          build_tools_unix="$sdk_unix/build-tools/35.0.0"
+          [[ -f "$build_tools_unix/apksigner.bat" ]]
+          mock_bin="$(mktemp -d)"
+          trap 'rm -rf "$mock_bin"' EXIT
+          cat > "$mock_bin/adb" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "${1:-}" == devices ]]; then
+            printf 'List of devices attached\r\nZY22LQVBQX\tdevice\r\n\r\n'
+            exit 0
+          fi
+          if [[ "${1:-}" == -s && "${2:-}" == ZY22LQVBQX ]]; then
+            shift 2
+          fi
+          case "$*" in
+            'shell dumpsys package com.spotify.music')
+              printf '    versionCode=146555520 minSdk=28 targetSdk=35\r\n    versionName=9.1.86.2432\r\n'
+              ;;
+            'shell su -c id')
+              exit 1
+              ;;
+            *)
+              printf 'unexpected adb args: %s\n' "$*" >&2
+              exit 2
+              ;;
+          esac
+          EOF
+          chmod +x "$mock_bin/adb"
+          base_path="$mock_bin:$java_bin:/ucrt64/bin:/usr/bin:/c/Windows/System32:/c/Windows"
+
+          # 1. Missing SDK must fail with an explanatory message, never silently.
+          set +e
+          missing_out="$(env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u APKSIGNER PATH="$base_path" bash installer/install.sh --rootless --check 2>&1)"
+          missing_rc=$?
+          set -e
+          printf '=== missing SDK (rc=%d) ===\n%s\n' "$missing_rc" "$missing_out"
+          [[ "$missing_rc" -ne 0 ]]
+          grep -q 'Error: Android SDK apksigner not found' <<<"$missing_out"
+
+          # 2a. Valid build-tools 35.0.0 (apksigner.bat) on PATH with ANDROID_HOME unset (Issue #1 layout).
+          path_out="$(env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u APKSIGNER PATH="$build_tools_unix:$base_path" bash installer/install.sh --rootless --check 2>&1)"
+          printf '=== apksigner.bat on PATH ===\n%s\n' "$path_out"
+          grep -q 'Spotify: 9.1.86.2432 (146555520)' <<<"$path_out"
+          grep -q 'Install mode: rootless' <<<"$path_out"
+
+          # 2b. Valid ANDROID_HOME (Windows path) containing build-tools/35.0.0/apksigner.bat.
+          sdk_out="$(env -u ANDROID_SDK_ROOT -u APKSIGNER ANDROID_HOME="$RUNNER_ANDROID_HOME" PATH="$base_path" bash installer/install.sh --rootless --check 2>&1)"
+          printf '=== apksigner.bat via ANDROID_HOME ===\n%s\n' "$sdk_out"
+          grep -q 'Spotify: 9.1.86.2432 (146555520)' <<<"$sdk_out"
+          grep -q 'Install mode: rootless' <<<"$sdk_out"
+
+          # 2c. Exercise real apksigner.bat sign + verify through run_apksigner under MSYS2 UCRT64.
+          env -u ANDROID_SDK_ROOT -u APKSIGNER ANDROID_HOME="$RUNNER_ANDROID_HOME" PATH="$base_path" bash -c '
+            set -euo pipefail
+            INSTALLER="$PWD/installer"
+            REPO="$PWD"
+            source "$INSTALLER/lib/ui.sh"
+            source "$INSTALLER/lib/lspatch.sh"
+            verify_lspatch
+            tmp="$(mktemp -d)"
+            trap "rm -rf \"$tmp\"" EXIT
+            python3 -c "import zipfile, sys; z = zipfile.ZipFile(sys.argv[1], \"w\"); z.writestr(\"AndroidManifest.xml\", b\"dummy\"); z.close()" "$tmp/in.apk"
+            printf "testpass123\n" > "$tmp/ks-pass"
+            cp "$tmp/ks-pass" "$tmp/key-pass"
+            keytool -genkeypair -keystore "$tmp/test.jks" -storepass:file "$tmp/ks-pass" -keypass:file "$tmp/key-pass" \
+              -alias test -keyalg RSA -keysize 2048 -validity 1 -dname "CN=Test"
+            run_apksigner sign --min-sdk-version 28 --ks "$tmp/test.jks" --ks-key-alias test --ks-pass "file:$tmp/ks-pass" --key-pass "file:$tmp/key-pass" --out "$tmp/out.apk" "$tmp/in.apk"
+            verify_out="$(run_apksigner verify --min-sdk-version 28 --print-certs "$tmp/out.apk")"
+            printf "%s\n" "$verify_out"
+            grep -Eq '^(Signer #1|V3\.[0-9]+ Signer:) certificate SHA-256 digest:' <<<"${verify_out//$'\''\r'\''/}"
+          '

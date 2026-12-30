@@ -1,19 +1,118 @@
 #!/usr/bin/env bash
+normalize_host_path() {
+    local path="${1:-}"
+    path="${path%$'\r'}"
+    if [[ -n "$path" && ! -e "$path" ]] && command -v cygpath >/dev/null 2>&1; then
+        local converted=""
+        converted="$(cygpath -u "$path" 2>/dev/null || true)"
+        if [[ -n "$converted" ]]; then
+            path="$converted"
+        fi
+    fi
+    printf '%s\n' "$path"
+}
+
+is_windows_batch() {
+    case "${1:-}" in
+        *.bat|*.BAT|*.cmd|*.CMD) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_usable_apksigner() {
+    local candidate="${1:-}"
+    [[ -n "$candidate" && -f "$candidate" ]] || return 1
+    if [[ -x "$candidate" ]]; then
+        return 0
+    fi
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*)
+            is_windows_batch "$candidate"
+            return
+            ;;
+    esac
+    return 1
+}
+
+read_sdk_from_local_properties() {
+    local props="$1"
+    [[ -f "$props" ]] || return 0
+    local raw=""
+    raw="$(sed -n '/^sdk\.dir=/{s/^sdk\.dir=//p; q;}' "$props" | tr -d '\r')"
+    # Gradle writes local.properties with Java .properties escaping (for example C\:\\Android\\Sdk).
+    raw="${raw//\\:/:}"
+    raw="${raw//\\\\/\\}"
+    printf '%s\n' "$raw"
+}
+
+find_sdk_apksigner() {
+    local sdk="${1:-}"
+    [[ -n "$sdk" && -d "$sdk/build-tools" ]] || return 0
+    local -a candidates=()
+    local line=""
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && candidates+=("$line")
+    done < <( { find "$sdk/build-tools" -maxdepth 2 -type f \( -name apksigner -o -name apksigner.bat \) 2>/dev/null || true; } | sort -V )
+    (( ${#candidates[@]} > 0 )) || return 0
+    local best="${candidates[${#candidates[@]}-1]}"
+    if [[ "$best" == *.bat && -x "${best%.bat}" ]]; then
+        best="${best%.bat}"
+    fi
+    printf '%s\n' "$best"
+}
+
+run_apksigner() {
+    if is_windows_batch "$APKSIGNER" && command -v cygpath >/dev/null 2>&1; then
+        local -a args=()
+        local arg=""
+        for arg in "$@"; do
+            if [[ "$arg" == file:* ]]; then
+                args+=("file:$(cygpath -w "${arg#file:}")")
+            else
+                args+=("$arg")
+            fi
+        done
+        MSYS2_ARG_CONV_EXCL='file:' "$APKSIGNER" "${args[@]}"
+    else
+        "$APKSIGNER" "$@"
+    fi
+}
+
 verify_lspatch() {
     require_command java
     require_command python3
     require_command keytool
-    if [[ -z "${APKSIGNER:-}" ]]; then
-        if command -v apksigner >/dev/null; then APKSIGNER="$(command -v apksigner)";
-        else
-            local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-            if [[ -z "$sdk" && -f "$REPO/local.properties" ]]; then
-                sdk="$(sed -n 's/^sdk.dir=//p' "$REPO/local.properties")"
+    if [[ -n "${APKSIGNER:-}" ]]; then
+        APKSIGNER="$(normalize_host_path "$APKSIGNER")"
+        is_usable_apksigner "$APKSIGNER" || die "APKSIGNER is not an executable apksigner tool: $APKSIGNER"
+    else
+        local candidate="" sdk="" tool=""
+        for tool in apksigner apksigner.bat; do
+            candidate="$(command -v "$tool" 2>/dev/null || true)"
+            if is_usable_apksigner "$candidate"; then
+                APKSIGNER="$candidate"
+                break
             fi
-            APKSIGNER="$(find "$sdk/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -1)"
+        done
+        if [[ -z "${APKSIGNER:-}" ]]; then
+            local -a sdk_roots=()
+            [[ -n "${ANDROID_HOME:-}" ]] && sdk_roots+=("$ANDROID_HOME")
+            [[ -n "${ANDROID_SDK_ROOT:-}" ]] && sdk_roots+=("$ANDROID_SDK_ROOT")
+            if [[ -f "$REPO/local.properties" ]]; then
+                sdk="$(read_sdk_from_local_properties "$REPO/local.properties")"
+                [[ -n "$sdk" ]] && sdk_roots+=("$sdk")
+            fi
+            for sdk in "${sdk_roots[@]}"; do
+                sdk="$(normalize_host_path "$sdk")"
+                candidate="$(find_sdk_apksigner "$sdk")"
+                if is_usable_apksigner "$candidate"; then
+                    APKSIGNER="$candidate"
+                    break
+                fi
+            done
         fi
     fi
-    [[ -x "$APKSIGNER" ]] || die 'Set APKSIGNER to the Android SDK apksigner executable.'
+    is_usable_apksigner "${APKSIGNER:-}" || die 'Android SDK apksigner not found. Install Android SDK build-tools (for example 35.0.0) and set ANDROID_HOME or ANDROID_SDK_ROOT, add build-tools to PATH, or set APKSIGNER to the apksigner executable.'
     local actual
     actual="$(sha256sum "$INSTALLER/vendor/lspatch.jar" | awk '{print $1}')"
     [[ "$actual" == 34a7611692b6cda1a21e3b26cbdaab3967bb83eff4ace6be69f2cd5392bb784f ]] || die 'Vendored LSPatch checksum mismatch.'
@@ -45,8 +144,8 @@ validate_patched() {
     sdk="$(adb_device shell getprop ro.build.version.sdk | tr -d '\r')"
     [[ "$sdk" =~ ^[0-9]+$ ]] || die 'Could not determine device API level.'
     for apk in "$@"; do
-        output="$("$APKSIGNER" verify --min-sdk-version "$sdk" --print-certs "$apk")" || die "Signature validation failed: $apk"
-        digest="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$output")"
+        output="$(run_apksigner verify --min-sdk-version "$sdk" --print-certs "$apk")" || die "Signature validation failed: $apk"
+        digest="$(sed -n '/^Signer #1 certificate SHA-256 digest: /{s/^Signer #1 certificate SHA-256 digest: //p; q;}' <<<"${output//$'\r'/}")"
         [[ -n "$digest" ]] || die 'Missing signer certificate.'
         if [[ -z "$first" ]]; then first="$digest"; fi
         [[ "$digest" == "$first" ]] || die 'Patched split certificates differ.'
@@ -106,7 +205,7 @@ patch_split_set() {
 
     for input in "${staged_inputs[@]}"; do
         output="$WORK/lspatch-input/${input##*/}"
-        if ! "$APKSIGNER" sign --ks "$temporary_signing_dir/input.jks" \
+        if ! run_apksigner sign --ks "$temporary_signing_dir/input.jks" \
                 --ks-key-alias spotitheme-staging --ks-pass "file:$password_file" \
                 --key-pass "file:$key_password_file" --out "$output" "$input"; then
             rm -rf "$temporary_signing_dir"
