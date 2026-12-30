@@ -32,7 +32,9 @@ The separate blurred_background_image_view resource was not observed in this pla
 ## Remaining coverage
 
 - The clean rootless artifact was installed in place. Final static-cover and featured-video captures passed. The manager visually confirms the retired toggle is absent; Latte, fixed mode and Auto Theme off remain selected.
-- Truly unrooted hardware and actual landscape player rendering remain unvalidated.
+- On 2026-12-30, full rootless installation with vendored LSPatch build 493 and the updated `apksigner` discovery passed end-to-end on an unrooted Samsung SM-A576B (Android 17 / API 37) starting from the verified store-signed Spotify 9.1.86.2432 APK; patched Spotify launched without crashing and received the `SpotiTheme` settings snapshot from `com.spotitheme.settings`.
+- Windows MSYS2 UCRT64 preflight (missing SDK failure message, `apksigner.bat` discovery via `PATH` and `ANDROID_HOME`, and `apksigner.bat` sign/verify) is checked in CI with Java 21, Build Tools 35.0.0, and mocked ADB.
+- Visual theme regression captures remain from the Android 16 handset, and actual landscape player rendering remains unvalidated.
 - Unconfirmed Canvas/full-screen image layouts intentionally retain native rendering.
 - Selected Repeat, a positive queued badge and a suitable related-video overflow sample remain unavailable. Active Connect was observed in-app; it does not establish Android system-route ownership.
 - Coverage is limited to the pinned Spotify build and tested Android environment.
